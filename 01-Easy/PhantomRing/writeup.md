@@ -530,4 +530,1022 @@ Together, they provide a more useful network indicator for a SOC investigation.
 
 ## 8. Identify the Reconnection Interval
 
-Next, I investigated how the malware behaves when it cannot connect to its C2
+Next, I investigated how the malware behaves when it cannot connect to its C2 server.
+
+A malware agent may attempt to reconnect after a failed connection.
+
+Understanding the retry interval can help analysts identify repeated connection attempts in network logs.
+
+### Step 1 – Search for connection and sleep-related strings
+
+```bash
+strings agent | grep -Ei 'sleep|reconnect|retry'
+```
+
+The investigation identified an error message:
+
+```text
+connect() failed: trying to reconnect
+```
+
+### Does this tell us the exact retry interval?
+
+No.
+
+The message tells us that the program contains reconnect-related behaviour, but it does not reveal how long the malware waits.
+
+To understand the timing, we need to inspect the program's symbols and code.
+
+### Step 2 – Examine the binary's symbols
+
+```bash
+nm -C agent | less
+```
+
+### What is `nm`?
+
+`nm` is a Linux utility that displays symbol information from executable files and object files.
+
+A symbol is a name associated with something inside a program.
+
+For example, symbols can represent:
+
+- Functions.
+- Global variables.
+- Static variables.
+
+Function names are especially useful during reverse engineering because they can provide clues about the program's internal structure.
+
+### What does `-C` mean?
+
+The `-C` option demangles C++ symbol names.
+
+C++ compilers often change function names during compilation to encode information such as namespaces, classes, and function parameters.
+
+This process is called name mangling.
+
+Demangling converts those encoded names into a more readable form.
+
+### Why use `less`?
+
+A binary can contain many symbols.
+
+Using `less` lets us search and navigate the output without displaying everything at once.
+
+The supplied analysis identifies the binary as not stripped.
+
+A stripped binary has much of its symbol and debugging information removed. A non-stripped binary can retain useful function names, making analysis easier.
+
+### Step 3 – Understand the reconnect behaviour
+
+The relevant connection-handling analysis identified a reconnect delay of:
+
+```text
+120 seconds
+```
+
+### Sherlock Question 4
+
+**What is the reconnection interval?**
+
+Answer:
+
+```text
+120
+```
+
+This means the agent waits 120 seconds before attempting another connection after a failed connection, according to the supplied analysis.
+
+**SOC relevance:** If this behaviour is observed on a monitored host, repeated connection attempts at a consistent interval may provide a useful clue during network investigation.
+
+---
+
+## 9. Identify the Number of Commands Supported by the Agent
+
+A post-exploitation agent may contain several built-in commands.
+
+These commands can allow an attacker to interact with a compromised system without needing to manually type every operating-system command.
+
+The next step was to identify the command handlers inside the binary.
+
+### Step 1 – Search for possible command names
+
+```bash
+strings agent | grep -E 'users|netstat|privesc|sdestruct|killbpf|exit|kick'
+```
+
+### Why use this command?
+
+I searched for terms that could represent the agent's capabilities.
+
+The investigation identified strings including:
+
+```text
+get
+recv
+users
+netstat
+kick
+privesc
+sdestruct
+killbpf
+exit
+```
+
+These names provide clues about the functionality implemented by the agent.
+
+For example:
+
+| String | Possible meaning |
+|---|---|
+| `users` | User enumeration |
+| `netstat` | Network information |
+| `privesc` | Privilege-escalation-related functionality |
+| `sdestruct` | Self-destruction-related functionality |
+| `killbpf` | BPF-related functionality |
+| `exit` | Exit command |
+
+These are interpretations of the names, not proof of every function's exact behaviour.
+
+### Step 2 – Identify command handler functions
+
+```bash
+nm agent | grep 'cmd_'
+```
+
+### Why use this command?
+
+The command has two parts:
+
+1. `nm agent` lists the binary's symbols.
+2. `grep 'cmd_'` filters the output for symbol names containing `cmd_`.
+
+The purpose is to identify functions that appear to handle commands.
+
+This is more reliable for counting command handlers than simply counting interesting strings, because a string might appear more than once or might not represent an actual command handler.
+
+The supplied investigation reports that the agent supports 11 commands.
+
+### Sherlock Question 5
+
+**How many commands does the agent support?**
+
+Answer:
+
+```text
+11
+```
+
+### Why does this matter?
+
+A post-exploitation agent is not necessarily just a basic reverse shell.
+
+It may contain multiple built-in capabilities for interacting with a compromised Linux system.
+
+For a SOC analyst, understanding these capabilities helps build an idea of what an attacker may be able to do after gaining access.
+
+---
+
+## 10. Identify the Networking Technology: io_uring
+
+The next finding involved a Linux technology called `io_uring`.
+
+### Step 1 – Search for io_uring references
+
+```bash
+strings agent | grep -i uring
+```
+
+### Why use this command?
+
+- `strings` extracts readable text from the executable.
+- `grep` searches the extracted text.
+- `-i` makes the search case-insensitive.
+
+I searched for `uring` because it is part of the name of the Linux interface `io_uring`.
+
+The investigation identified these function names:
+
+```text
+io_uring_queue_init
+io_uring_get_sqe
+io_uring_submit
+io_uring_wait_cqe
+```
+
+These names provide evidence that the binary contains references to the io_uring interface.
+
+### Step 2 – Inspect ELF symbols
+
+```bash
+readelf -Ws agent | grep -i uring
+```
+
+### What is `readelf`?
+
+`readelf` is a utility for examining ELF files.
+
+It can display information about:
+
+- ELF headers.
+- Program headers.
+- Section headers.
+- Symbol tables.
+- Dynamic linking information.
+
+### Understanding the options
+
+**`-W`**
+
+Displays wide output instead of truncating long lines.
+
+**`-s`**
+
+Displays the symbol table.
+
+The pipe then sends that output to `grep`, which searches for `uring`.
+
+### Why use both `strings` and `readelf`?
+
+They provide different types of information.
+
+- `strings` finds readable text embedded in the binary.
+- `readelf` helps inspect the executable's symbol information.
+
+Using both gives us additional context about the binary's references to io_uring.
+
+### What is io_uring?
+
+`io_uring` is a Linux asynchronous I/O interface.
+
+It allows programs to submit I/O operations through queues and receive completion notifications.
+
+A simplified explanation:
+
+- A program places an I/O request into a submission queue.
+- The kernel processes the request.
+- The result is made available through a completion queue.
+
+This allows applications to handle I/O operations asynchronously.
+
+### Why is this interesting in malware analysis?
+
+It tells us something about the technology used by the binary.
+
+It is also a useful clue when investigating unusual Linux programs that use less familiar I/O interfaces.
+
+However, the presence of io_uring does not automatically mean the malware is malicious. It is one technical characteristic that should be considered alongside the other findings.
+
+### Sherlock Question 6
+
+**Which networking technology does the malware use?**
+
+Answer:
+
+```text
+io_uring
+```
+
+---
+
+## 11. Identify the File Used to Enumerate Logged-in Users
+
+Next, I investigated how the malware identifies currently logged-in users.
+
+This is useful because an attacker may want to know which users are active on a compromised machine.
+
+### Step 1 – Search for login-related strings
+
+```bash
+strings agent | grep -Ei 'utmp|wtmp|users'
+```
+
+### Why use this command?
+
+The search looks for:
+
+- `utmp`
+- `wtmp`
+- `users`
+
+These terms are associated with Linux login and session information.
+
+The investigation identified:
+
+```text
+/var/run/utmp
+```
+
+### What is `/var/run/utmp`?
+
+`utmp` is a Linux system database that records information about current login sessions.
+
+Depending on the system and its implementation, the records can contain information such as:
+
+- Username.
+- Terminal.
+- Login session information.
+- Host information.
+
+This can help a program identify users who are currently logged in.
+
+### Sherlock Question 7
+
+**Which file does the malware use to enumerate logged-in users?**
+
+Answer:
+
+```text
+/var/run/utmp
+```
+
+### SOC relevance
+
+Unexpected access to login-session information can be worth investigating when it is associated with suspicious processes.
+
+It may indicate that a program is collecting information about the current system environment.
+
+The presence of this path in the binary is a useful clue, but additional analysis is needed to establish exactly how and when the file is accessed.
+
+---
+
+## 12. Identify the Directory Associated with Privilege Escalation
+
+The next question involved a directory associated with the malware's privilege-escalation-related functionality.
+
+### Step 1 – Search for relevant strings
+
+```bash
+strings agent | grep -E '/usr/bin|privesc'
+```
+
+### Why use this command?
+
+I searched for two related clues:
+
+- `/usr/bin`
+- `privesc`
+
+The first is a Linux directory path, while the second appears to be associated with privilege-escalation functionality.
+
+The investigation identified:
+
+```text
+/usr/bin
+```
+
+### What is `/usr/bin`?
+
+On many Linux distributions, `/usr/bin` contains a large collection of executable programs.
+
+These can include:
+
+- Standard user commands.
+- Administrative utilities.
+- System tools.
+- Other installed applications.
+
+### What is privilege escalation?
+
+Privilege escalation occurs when a user or process obtains permissions beyond those it originally had.
+
+For example:
+
+- A normal user obtains root privileges.
+- A process gains access to restricted files.
+- A program abuses a permission or configuration weakness.
+
+### Sherlock Question 8
+
+**Which directory is associated with the privilege-escalation functionality?**
+
+Answer:
+
+```text
+/usr/bin
+```
+
+### Important forensic note
+
+Finding `/usr/bin` in a binary does not prove that privilege escalation successfully occurred.
+
+The path is a clue associated with the relevant functionality. To understand exactly how it is used, an analyst should inspect the corresponding function and its instructions.
+
+---
+
+## 13. Identify the BPF-related Artifact
+
+The next step was to investigate strings associated with BPF.
+
+### Step 1 – Search for BPF-related information
+
+```bash
+strings agent | grep -Ei 'bpf|anon_inode'
+```
+
+### Why use this command?
+
+I searched for:
+
+- `bpf`
+- `anon_inode`
+
+These terms can reveal references to Linux BPF-related functionality.
+
+The investigation identified:
+
+```text
+anon_inode:bpf-map
+```
+
+### What is BPF?
+
+BPF originally stood for Berkeley Packet Filter.
+
+Modern Linux uses extended BPF, commonly called eBPF, for several types of kernel-level operations.
+
+Examples include:
+
+- Network monitoring.
+- Performance analysis.
+- Security observability.
+- Tracing.
+- Monitoring system activity.
+
+### What is a BPF map?
+
+A BPF map is a data structure that allows BPF programs and user-space applications to store and exchange information.
+
+Different map types support different kinds of data and access patterns.
+
+### What does `anon_inode:bpf-map` mean?
+
+Linux can represent certain kernel objects through anonymous inodes.
+
+The string:
+
+```text
+anon_inode:bpf-map
+```
+
+is associated with an anonymous inode representing a BPF map.
+
+This is a useful clue that the binary contains functionality related to BPF objects.
+
+### Sherlock Question 9
+
+**Which BPF-related artifact was identified?**
+
+Answer:
+
+```text
+anon_inode:bpf-map
+```
+
+### Why is this important?
+
+The investigation also identified a command handler named:
+
+```text
+killbpf
+```
+
+This suggests that the agent contains functionality related to BPF.
+
+The supplied analysis associates this functionality with interference in BPF-based monitoring.
+
+To determine exactly what it does, we need to examine the function's instructions rather than relying only on its name.
+
+---
+
+## 14. Identify the First Kernel Tracing File Disabled by the Malware
+
+This was the point where I moved from basic string analysis towards reverse engineering.
+
+So far, I had mostly searched for readable information inside the executable.
+
+Now I needed to understand what a particular function actually does.
+
+For this, I used radare2.
+
+### Step 1 – Install radare2
+
+If it is not already installed:
+
+```bash
+sudo apt install radare2
+```
+
+**What does this command do?**
+
+- `sudo` runs the command with elevated privileges.
+- `apt` is the package manager used by Debian-based distributions.
+- `install` tells the package manager to install a package.
+- `radare2` is the package name.
+
+I needed radare2 because it provides tools for inspecting compiled programs and understanding their internal instructions.
+
+### Step 2 – Open the binary in radare2
+
+```bash
+r2 -A agent
+```
+
+### What does this command do?
+
+- `r2` starts radare2.
+- `-A` performs automatic analysis when opening the binary.
+- `agent` is the executable being examined.
+
+Automatic analysis attempts to identify useful information such as functions and code references.
+
+**Important:** Opening a file in radare2 for static analysis does not mean that we are executing the malware.
+
+### Step 3 – Understand the basic radare2 commands
+
+Once inside radare2, the following commands are useful:
+
+| Command | Purpose |
+|---|---|
+| `afl` | List discovered functions |
+| `iz` | Display strings |
+| `ii` | Display imported functions |
+| `s main` | Seek to the main function |
+| `pdf` | Disassemble the current function |
+| `axt` | Find cross-references to an address |
+| `q` | Quit radare2 |
+
+These commands are useful because reverse engineering is often about moving between functions, strings, and the instructions that use them.
+
+### Step 4 – List discovered functions
+
+```text
+afl
+```
+
+**What does `afl` mean?**
+
+- `a` relates to analysis.
+- `f` relates to functions.
+- `l` means list.
+
+It displays functions discovered by radare2.
+
+A function is a section of a program that performs a particular task.
+
+For example, a program may contain separate functions for:
+
+- Establishing network connections.
+- Handling commands.
+- Enumerating users.
+- Managing files.
+- Cleaning up resources.
+
+### Step 5 – Find the BPF-related function
+
+```text
+afl~killbpf
+```
+
+The `~` operator filters radare2 output.
+
+Here, I searched the function list for:
+
+```text
+killbpf
+```
+
+This helped identify the function associated with the BPF-related behaviour.
+
+### Step 6 – Navigate to the function
+
+```text
+s sym.cmd_killbpf
+```
+
+**What does `s` do?**
+
+The `s` command changes the current analysis location, also called the seek position.
+
+In this case, I navigated to the function:
+
+```text
+sym.cmd_killbpf
+```
+
+This allows us to inspect the function directly instead of searching through the entire executable.
+
+### Step 7 – Disassemble the function
+
+```text
+pdf
+```
+
+**What does `pdf` do?**
+
+It displays the disassembly of the current function.
+
+Disassembly converts machine instructions into assembly-language representations that are easier for analysts to inspect.
+
+For example, a function might contain instructions that:
+
+1. Load a file path.
+2. Open a file.
+3. Write a value.
+4. Close the file.
+
+By examining these instructions and their arguments, we can understand what the function is attempting to do.
+
+The relevant path identified during this analysis was:
+
+```text
+/sys/kernel/debug/tracing/tracing_on
+```
+
+### Sherlock Question 10
+
+**What is the first kernel tracing file disabled by the malware?**
+
+Answer:
+
+```text
+/sys/kernel/debug/tracing/tracing_on
+```
+
+### What is this file?
+
+Linux provides kernel tracing capabilities through frameworks such as ftrace.
+
+The `tracing_on` control file is used to enable or disable tracing.
+
+Disabling tracing can reduce visibility into certain kernel activities.
+
+### Why is this important for a SOC analyst?
+
+Security monitoring depends on visibility.
+
+If suspicious software attempts to interfere with monitoring or tracing, it may make it harder for defenders to investigate system activity.
+
+This can be an indication of possible defense evasion.
+
+**Important:** The presence of this path and the relevant function provide evidence of the malware's intended capability. Whether the action successfully occurred on an affected machine would require execution or system-level evidence.
+
+---
+
+## 15. Investigate the Malware's Self-Deletion Target
+
+The supplied investigation also began examining whether the malware contains self-deletion functionality.
+
+This is important because malware may attempt to remove its executable after running.
+
+### Step 1 – Search for deletion-related strings
+
+```bash
+strings agent | grep -Ei 'unlink|proc/self|destruct'
+```
+
+### Why use this command?
+
+I searched for three terms:
+
+- `unlink`
+- `proc/self`
+- `destruct`
+
+`unlink` is a Linux system call and command-related term associated with removing filesystem directory entries.
+
+`/proc` is a virtual filesystem that exposes information about processes and the running system.
+
+The search identified:
+
+```text
+/proc/self/exe
+```
+
+### What is `/proc/self/exe`?
+
+Linux provides process information through the `/proc` filesystem.
+
+The path:
+
+```text
+/proc/self
+```
+
+refers to the current process.
+
+The special path:
+
+```text
+/proc/self/exe
+```
+
+is a symbolic link referring to the executable associated with the current process.
+
+It can be useful when a program needs to refer to its own executable.
+
+### Why is this interesting?
+
+The combination of:
+
+- A self-destruction-related function name.
+- Deletion-related strings.
+- `/proc/self/exe`.
+
+provides a reason to investigate whether the program attempts to remove its own executable.
+
+However, the supplied investigation text ends before showing the relevant function disassembly or confirming the deletion operation.
+
+Therefore, I am recording this as an investigative lead, not a confirmed conclusion.
+
+**Current finding:**
+
+```text
+/proc/self/exe
+```
+
+**Status:** Identified in the binary's strings; exact self-deletion behaviour requires further verification through function analysis.
+
+---
+## 16. Investigate the Self-Destruction Mechanism
+
+The final two questions focus on how the agent identifies its own executable and how it receives the instruction to delete itself.
+
+This is important because some malware attempts to remove its executable after performing its tasks. This can make later forensic investigation more difficult.
+
+### Task 11 – Identify the procfs path used to locate the executable
+
+The first step was to search the binary for references to its own process and executable.
+
+Command:
+
+```bash
+strings agent | grep -Ei 'unlink|proc/self|destruct'
+```
+
+The investigation identified:
+
+```text
+/proc/self/exe
+```
+
+**What is `/proc/self/exe`?**
+
+Linux provides process information through a virtual filesystem called `/proc`.
+
+- `/proc` contains information about running processes and the system.
+- `self` refers to the process accessing the path.
+- `exe` is a symbolic link pointing to the executable associated with that process.
+
+Therefore, `/proc/self/exe` allows a running program to refer to its own executable.
+
+**Why is this important?**
+
+If malware wants to remove its own executable, it first needs a way to identify the file associated with its running process.
+
+The `/proc/self/exe` path provides a way to locate that executable.
+
+**Task 11 Answer:**
+
+```text
+/proc/self/exe
+```
+
+### Task 12 – Identify the command string that triggers self-deletion
+
+Next, I investigated the command handler associated with self-destruction.
+
+Earlier string analysis identified:
+
+```text
+sdestruct
+```
+
+This is a clue that the agent contains a self-destruction-related command.
+
+However, finding a string is not enough to prove that it is the exact command compared by the program. To verify this, we need to inspect the corresponding function.
+
+Open the binary:
+
+```bash
+r2 -A agent
+```
+
+List functions containing the relevant name:
+
+```text
+afl~sdestruct
+```
+
+**Why use this command?**
+
+- `afl` lists functions discovered by radare2.
+- `~sdestruct` filters the output for functions containing `sdestruct`.
+
+If the function is named `sym.cmd_sdestruct`, navigate to it:
+
+```text
+s sym.cmd_sdestruct
+```
+
+Then display its instructions:
+
+```text
+pdf
+```
+
+**What should we look for?**
+
+Inspect the function for string comparisons or conditional checks.
+
+For example, a program may compare an incoming command with a specific string. If the comparison succeeds, it may execute the self-destruction routine.
+
+The important point is to identify the actual command string used in that comparison, rather than relying only on the function name.
+
+**Likely Task 12 Answer from the earlier string findings:**
+
+```text
+sdestruct
+```
+
+**Verification note:** Confirm this value against the comparison inside the `cmd_sdestruct` function before treating it as a fully verified finding.
+
+### Why are these findings important?
+
+Together, these findings help explain the possible self-destruction mechanism:
+
+1. The agent can refer to its own executable using `/proc/self/exe`.
+2. It contains a self-destruction-related command handler.
+3. The command may trigger the deletion routine.
+4. This behaviour could make later malware collection and forensic analysis more difficult.
+
+A SOC analyst should investigate whether the command was actually received and whether the executable was successfully deleted. Static analysis alone does not prove that either event occurred.
+## 16. Indicators of Compromise (IOCs) and Important Findings
+
+During this investigation, I identified the following indicators and technical characteristics.
+
+### Network indicators
+
+| Indicator | Finding |
+|---|---|
+| C2 IP address | `192.168.56.1` |
+| C2 port | `4445` |
+| Complete endpoint | `192.168.56.1:4445` |
+| Reconnection interval | `120` seconds |
+
+### File and system indicators
+
+| Indicator | Finding |
+|---|---|
+| User enumeration file | `/var/run/utmp` |
+| Privilege-escalation-related directory | `/usr/bin` |
+| BPF-related artifact | `anon_inode:bpf-map` |
+| Kernel tracing file | `/sys/kernel/debug/tracing/tracing_on` |
+| Self-deletion-related path | `/proc/self/exe` |
+
+### Malware characteristics
+
+| Characteristic | Finding |
+|---|---|
+| File format | ELF |
+| Architecture described in guidance | 64-bit x86-64 |
+| Linking | Dynamically linked |
+| Networking technology | `io_uring` |
+| Supported commands | 11 |
+| BPF-related handler | `killbpf` |
+| Reconnection behaviour | 120-second delay |
+
+### SHA256
+
+```text
+2d7b1b2178f76c26893b2a56cbf9b36700235259e76b893d53817d5b66b634a5
+```
+
+---
+
+## 17. SOC Analyst Perspective
+
+The purpose of malware analysis is not simply to collect strings or answer challenge questions.
+
+The important part is understanding what the findings mean for defenders.
+
+Based on the supplied static-analysis findings, the binary contains several capabilities that would be important to investigate in a real environment.
+
+### 17.1 Command and Control communication
+
+The binary contains a C2 endpoint:
+
+```text
+192.168.56.1:4445
+```
+
+A SOC analyst could use this information to search:
+
+- Firewall logs.
+- Network connection records.
+- IDS/IPS alerts.
+- Proxy logs, where applicable.
+- EDR network telemetry.
+
+The analyst would need to determine whether a host actually communicated with this endpoint.
+
+### 17.2 User enumeration
+
+The binary references:
+
+```text
+/var/run/utmp
+```
+
+This suggests functionality associated with identifying active login sessions.
+
+If related activity were observed on a compromised Linux host, an analyst could investigate which process accessed the file and what happened around the same time.
+
+### 17.3 BPF-related activity
+
+The presence of:
+
+```text
+anon_inode:bpf-map
+```
+
+and the `killbpf` function is important because the binary contains BPF-related functionality.
+
+The analyst should investigate whether the process attempted to interfere with BPF-based monitoring or other kernel-level security controls.
+
+### 17.4 Kernel tracing interference
+
+The identified path:
+
+```text
+/sys/kernel/debug/tracing/tracing_on
+```
+
+is associated with Linux kernel tracing.
+
+An attempt to disable tracing could reduce visibility into system activity.
+
+This is a potential defense-evasion concern.
+
+### 17.5 Possible self-deletion
+
+The path:
+
+```text
+/proc/self/exe
+```
+
+is an additional investigative lead.
+
+If self-deletion behaviour is confirmed, defenders should consider collecting forensic evidence before the file disappears.
+
+---
+
+## 18. Final Sherlock Answers
+
+| Question | Answer |
+|---|---|
+| Q1 – SHA256 hash | `2d7b1b2178f76c26893b2a56cbf9b36700235259e76b893d53817d5b66b634a5` |
+| Q2 – C2 IP address | `192.168.56.1` |
+| Q3 – C2 port | `4445` |
+| Q4 – Reconnection interval | `120` |
+| Q5 – Number of supported commands | `11` |
+| Q6 – Networking technology | `io_uring` |
+| Q7 – Logged-in user enumeration file | `/var/run/utmp` |
+| Q8 – Privilege-escalation-related directory | `/usr/bin` |
+| Q9 – BPF-related artifact | `anon_inode:bpf-map` |
+| Q10 – First kernel tracing file disabled | `/sys/kernel/debug/tracing/tracing_on` |
+
+---
+
+## 19. What I Learned
+
+PhantomRing helped me understand the basic workflow of static Linux malware analysis.
+
+Before this challenge, reverse engineering could seem difficult because compiled programs contain machine instructions rather than readable source code.
+
+This investigation showed me that I can start with simpler tools and gradually move towards more advanced analysis.
+
+My main takeaways:
+
+1. **File identification:** The `file` command helps identify the format and architecture of a suspicious executable.
+2. **Hashing:** SHA256 provides a useful identifier for malware samples.
+3. **String extraction:** The `strings` command can reveal useful information hidden inside compiled binaries.
+4. **Searching:** `grep` helps narrow down large amounts of output.
+5. **Symbol analysis:** `nm` helps identify functions and understand the structure of a program.
+6. **ELF analysis:** `readelf` provides information about the executable and its symbols.
+7. **Reverse engineering:** radare2 allows analysts to inspect functions and understand their instructions without executing the malware.
+8. **IOC extraction:** IP addresses, ports, hashes, and file paths can support detection and incident response.
+9. **Defence evasion:** BPF and kernel tracing-related functionality can be important clues when investigating suspicious Linux software.
+
+## 20. Conclusion
+
+PhantomRing was a useful introduction to static malware analysis and reverse engineering.
+
+By combining basic Linux commands with binary-analysis tools, I identified the sample's SHA256 hash, C2 endpoint, reconnection interval, supported command count, and several Linux-specific capabilities.
+
+The most valuable lesson was learning how to move from a simple readable string to a deeper investigation of the function that uses it.
+
+I also learned that finding a suspicious string does not automatically prove that the associated action occurred. A good malware investigation must distinguish between what the binary contains, what its code appears designed to do, and what actually happened on an affected system.
+
+This challenge strengthened my understanding of Linux malware analysis, ELF binaries, IOC extraction, and the importance of evidence-based reporting.
